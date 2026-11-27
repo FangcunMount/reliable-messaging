@@ -107,18 +107,29 @@ func (cs *defaultClientSession) startUp() {
 	cs.cli.sessionWG.Add(1)
 	go func() {
 		defer cs.cli.sessionWG.Done()
+		restoreSettings := false
 		for {
 			select {
 			case <-cs.cli.done:
 				return
 			default:
 			}
-			// ensure that observer is present, if not wait for it to be regenerated on publish.
-			observer, acquired_observer := cs._acquire_observer()
-			if !acquired_observer {
+			observer, acquired := cs._acquire_observer()
+			if !acquired {
+				if restoreSettings {
+					select {
+					case <-cs.cli.done:
+						return
+					default:
+					}
+					if err := cs.reopenWithSettings(); err != nil {
+						cs.cli.log.Infof("Telemetry settings recovery failed: %v", err)
+					}
+				}
 				continue
 			}
 
+			restoreSettings = false
 			response, err := observer.Recv()
 			if err != nil {
 				// If the client has not yet initialized, propagate the error to startUp() so it can
@@ -145,6 +156,7 @@ func (cs *defaultClientSession) startUp() {
 					// we are recovering but we failed to read the message again, resetting observer
 					cs.cli.log.Infof("Failed to recover, err=%v", err)
 					cs.release()
+					restoreSettings = true
 					cs.recovering = false
 				}
 				continue
@@ -159,6 +171,7 @@ func (cs *defaultClientSession) startUp() {
 				} else {
 					cs.cli.log.Errorf("Failed to recover, Some of the servers are unhealthy, Heartbeat err=%w", err)
 					cs.release()
+					restoreSettings = true
 				}
 				cs.recovering = false
 			}
@@ -215,15 +228,30 @@ func (cs *defaultClientSession) publish(ctx context.Context, common *v2.Telemetr
 
 	cs.observerLock.Lock()
 	defer cs.observerLock.Unlock()
-	if cs.observer == nil {
-		tc, err := cs.cli.clientManager.Telemetry(ctx, cs.endpoints, cs.timeout)
-		if err != nil {
-			return err
-		}
-		cs.observer = tc
+	if cs.observer != nil {
+		return cs.observer.Send(common)
 	}
-	err = cs.observer.Send(common)
-	return err
+	return cs.openObserverLocked(ctx, common)
+}
+
+func (cs *defaultClientSession) reopenWithSettings() error {
+	cs.observerLock.Lock()
+	defer cs.observerLock.Unlock()
+	if cs.observer != nil {
+		return nil
+	}
+	ctx := cs.cli.Sign(context.Background())
+	return cs.openObserverLocked(ctx, cs.cli.getSettingsCommand())
+}
+
+// openObserverLocked starts a telemetry exchange under the exclusive observer lock.
+func (cs *defaultClientSession) openObserverLocked(ctx context.Context, command *v2.TelemetryCommand) error {
+	observer, err := cs.cli.clientManager.Telemetry(ctx, cs.endpoints, cs.timeout)
+	if err != nil {
+		return err
+	}
+	cs.observer = observer
+	return observer.Send(command)
 }
 
 type NewClientFunc func(*Config, ...ClientOption) (Client, error)

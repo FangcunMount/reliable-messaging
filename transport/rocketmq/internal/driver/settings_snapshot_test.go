@@ -16,7 +16,9 @@ import (
 	"github.com/apache/rocketmq-clients/golang/v5/pkg/utils"
 	v2 "github.com/apache/rocketmq-clients/golang/v5/protocol/v2"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -101,14 +103,22 @@ type settingsSnapshotServer struct {
 	boundedTransactionServer
 	commands atomic.Int32
 	observed chan struct{}
+	reopened chan *v2.Settings
+	streams  atomic.Int32
 }
 
 func (s *settingsSnapshotServer) Telemetry(stream v2.MessagingService_TelemetryServer) error {
+	streamNumber := s.streams.Add(1)
 	for {
-		if _, err := stream.Recv(); err != nil {
+		command, err := stream.Recv()
+		if err != nil {
 			return err
 		}
 		n := s.commands.Add(1)
+		if s.reopened != nil && streamNumber == 1 && n == 2 {
+			// Drop the first stream after the startup send and initial scheduled sync.
+			return status.Error(codes.Unavailable, "fixture telemetry interrupted")
+		}
 		select {
 		case s.observed <- struct{}{}:
 		default:
@@ -116,6 +126,12 @@ func (s *settingsSnapshotServer) Telemetry(stream v2.MessagingService_TelemetryS
 		if err := stream.Send(&v2.TelemetryCommand{Command: &v2.TelemetryCommand_Settings{
 			Settings: serverProducerSettings(n%5 + 1)}}); err != nil {
 			return err
+		}
+		if s.reopened != nil && streamNumber > 1 {
+			select {
+			case s.reopened <- command.GetSettings():
+			default:
+			}
 		}
 	}
 }
@@ -187,5 +203,61 @@ func TestProducerSettingsSnapshotsReachActualTLSStream(t *testing.T) {
 	}
 	if service.commands.Load() < 200 {
 		t.Fatalf("actual telemetry exchanges=%d", service.commands.Load())
+	}
+}
+
+func TestProducerSettingsAreRestoredAfterTelemetryDisconnect(t *testing.T) {
+	certificate := httptest.NewTLSServer(http.NotFoundHandler())
+	cert := certificate.TLS.Certificates[0]
+	certificate.Close()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := listener.Addr().String()
+	endpoint, err := utils.ParseTarget(address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := &settingsSnapshotServer{
+		boundedTransactionServer: boundedTransactionServer{endpoint: endpoint},
+		reopened:                 make(chan *v2.Settings, 1),
+	}
+	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})))
+	v2.RegisterMessagingServiceServer(server, service)
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	producer, err := NewProducer(&Config{Endpoint: address}, WithTopics("fixture"),
+		WithClientFunc(func(c *Config, opts ...ClientOption) (Client, error) {
+			return NewClient(c, append(opts, WithConnOptions(WithTLSConfig(&tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12})))...)
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := producer.(*defaultProducer)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if err := p.StartContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := p.GracefulStop(); err != nil {
+			t.Error(err)
+		}
+	}()
+	select {
+	case settings := <-service.reopened:
+		if settings.GetPublishing() == nil {
+			t.Fatal("reopened telemetry did not restore producer settings")
+		}
+	case <-ctx.Done():
+		t.Fatalf("telemetry did not restore settings after %d commands on %d streams",
+			service.commands.Load(), service.streams.Load())
 	}
 }
