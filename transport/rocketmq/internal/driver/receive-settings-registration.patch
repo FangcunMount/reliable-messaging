@@ -1,0 +1,219 @@
+--- a/client.go
++++ b/client.go
+@@ -53,0 +54,5 @@
++type telemetryRegistration struct {
++	done       chan struct{}
++	registered bool // guarded by observerLock
++}
++
+@@ -58,0 +64 @@
++	registration     *telemetryRegistration
+@@ -61 +66,0 @@
+-	recovering       bool
+@@ -71,4 +76,3 @@
+-		endpoints:  endpoints,
+-		cli:        cli,
+-		timeout:    365 * 24 * time.Hour,
+-		recovering: false,
++		endpoints: endpoints,
++		cli:       cli,
++		timeout:   365 * 24 * time.Hour,
+@@ -97,2 +101,2 @@
+-func (cs *defaultClientSession) _execute_server_telemetry_command(command *v2.TelemetryCommand) {
+-	err := cs.handleTelemetryCommand(command)
++func (cs *defaultClientSession) _execute_server_telemetry_command(observer v2.MessagingService_TelemetryClient, command *v2.TelemetryCommand) {
++	err := cs.handleTelemetryCommand(observer, command)
+@@ -110,0 +115 @@
++		var recoveringObserver v2.MessagingService_TelemetryClient
+@@ -138 +143 @@
+-				if !cs.recovering {
++				if recoveringObserver != observer {
+@@ -146 +151 @@
+-					cs.recovering = true
++					recoveringObserver = observer
+@@ -150,2 +155,2 @@
+-					cs.release()
+-					cs.recovering = false
++					cs.release(observer)
++					recoveringObserver = nil
+@@ -156 +161 @@
+-			if cs.recovering {
++			if recoveringObserver == observer {
+@@ -160 +165 @@
+-				if err == nil && hearbeat_response.Status.Code == v2.Code_OK {
++				if err == nil && hearbeat_response.GetStatus().GetCode() == v2.Code_OK {
+@@ -164 +169,3 @@
+-					cs.release()
++					cs.release(observer)
++					recoveringObserver = nil
++					continue
+@@ -166 +173 @@
+-				cs.recovering = false
++				recoveringObserver = nil
+@@ -168 +175 @@
+-			cs._execute_server_telemetry_command(response)
++			cs._execute_server_telemetry_command(observer, response)
+@@ -172 +179 @@
+-func (cs *defaultClientSession) handleTelemetryCommand(response *v2.TelemetryCommand) error {
++func (cs *defaultClientSession) handleTelemetryCommand(observer v2.MessagingService_TelemetryClient, response *v2.TelemetryCommand) error {
+@@ -179 +186,13 @@
+-		cs.cli.onSettingsCommand(cs.endpoints, c.Settings)
++		cs.observerLock.Lock()
++		defer cs.observerLock.Unlock()
++		if cs.observer != observer {
++			return nil
++		}
++		if err := cs.cli.onSettingsCommand(cs.endpoints, c.Settings); err != nil {
++			return err
++		}
++		// RocketMQ registers the client before returning the successful Settings frame.
++		if response.GetStatus() != nil && response.GetStatus().GetCode() == v2.Code_OK && !cs.registration.registered {
++			cs.registration.registered = true
++			close(cs.registration.done)
++		}
+@@ -195 +214 @@
+-func (cs *defaultClientSession) release() {
++func (cs *defaultClientSession) release(observer v2.MessagingService_TelemetryClient) {
+@@ -197,0 +217,6 @@
++	if observer != nil && cs.observer == observer {
++		cs.releaseLocked()
++	}
++}
++
++func (cs *defaultClientSession) releaseLocked() {
+@@ -200,0 +226,3 @@
++	if cs.registration != nil && !cs.registration.registered {
++		close(cs.registration.done)
++	}
+@@ -201,0 +230 @@
++	cs.registration = nil
+@@ -203,0 +233,44 @@
++
++func (cs *defaultClientSession) currentRegistration() *telemetryRegistration {
++	cs.observerLock.RLock()
++	defer cs.observerLock.RUnlock()
++	return cs.registration
++}
++
++func (cs *defaultClientSession) recoverReceiveSettings(ctx context.Context, previous *telemetryRegistration) bool {
++	select {
++	case <-ctx.Done():
++		return false
++	case <-cs.cli.done:
++		return false
++	default:
++	}
++	cs.observerLock.Lock()
++	// Concurrent receives that saw the same broken stream share its replacement.
++	if cs.observer != nil && cs.registration == previous {
++		cs.releaseLocked()
++	}
++	if cs.registration == nil {
++		cs.registration = &telemetryRegistration{done: make(chan struct{})}
++		cs.settingsPending = true
++	}
++	registration := cs.registration
++	cs.observerLock.Unlock()
++
++	select {
++	case <-ctx.Done():
++		return false
++	case <-cs.cli.done:
++		return false
++	case <-registration.done:
++		cs.observerLock.RLock()
++		defer cs.observerLock.RUnlock()
++		select {
++		case <-cs.cli.done:
++			return false
++		default:
++			return cs.registration == registration && registration.registered
++		}
++	}
++}
++
+@@ -245,0 +319,3 @@
++	if cs.registration == nil {
++		cs.registration = &telemetryRegistration{done: make(chan struct{})}
++	}
+@@ -331,0 +408,6 @@
++func (cli *defaultClient) findDefaultClientSession(target string) *defaultClientSession {
++	cli.endpointsTelemetryClientsLock.RLock()
++	defer cli.endpointsTelemetryClientsLock.RUnlock()
++	return cli.endpointsTelemetryClientTable[target]
++}
++
+@@ -333,4 +415 @@
+-	cli.endpointsTelemetryClientsLock.RLock()
+-	tc, ok := cli.endpointsTelemetryClientTable[target]
+-	cli.endpointsTelemetryClientsLock.RUnlock()
+-	if ok {
++	if tc := cli.findDefaultClientSession(target); tc != nil {
+--- a/simple_consumer.go
++++ b/simple_consumer.go
+@@ -212,0 +213,3 @@
++// RocketMQ 5.5.1 dereferences missing Settings before validating or popping the queue.
++const missingReceiveSettings = `Cannot invoke "apache.rocketmq.v2.Settings.getClientType()" because "settings" is null. NullPointerException. org.apache.rocketmq.proxy.grpc.v2.consumer.ReceiveMessageActivity.receiveMessage(ReceiveMessageActivity.java:67)`
++
+@@ -214 +216,0 @@
+-	ctx = sc.cli.Sign(ctx)
+@@ -216,0 +219,29 @@
++
++	target := utils.EndpointsToString(messageQueue.GetBroker().GetEndpoints())
++	session := sc.cli.findDefaultClientSession(target)
++	var registration *telemetryRegistration
++	if session != nil {
++		registration = session.currentRegistration()
++	}
++	messages, missingSettings, err := sc.receiveMessageOnce(ctx, request, messageQueue)
++	if !missingSettings || ctx.Err() != nil {
++		return messages, err
++	}
++	sc.cli.log.Infof("Broker has no ReceiveMessage Settings for client; restoring telemetry registration, target=%s", target)
++	if session == nil {
++		var sessionErr error
++		session, sessionErr = sc.cli.getDefaultClientSession(target)
++		if sessionErr != nil {
++			return nil, err
++		}
++	}
++	if !session.recoverReceiveSettings(ctx, registration) || ctx.Err() != nil {
++		return nil, err
++	}
++	sc.cli.log.Infof("Broker confirmed Settings; retrying ReceiveMessage once, target=%s", target)
++	messages, _, err = sc.receiveMessageOnce(ctx, request, messageQueue)
++	return messages, err
++}
++
++func (sc *defaultSimpleConsumer) receiveMessageOnce(ctx context.Context, request *v2.ReceiveMessageRequest, messageQueue *v2.MessageQueue) ([]*MessageView, bool, error) {
++	ctx = sc.cli.Sign(ctx)
+@@ -220 +251 @@
+-		return nil, err
++		return nil, false, err
+@@ -250 +281 @@
+-		return nil, fmt.Errorf("[error] CODE=DEADLINE_EXCEEDED")
++		return nil, false, fmt.Errorf("[error] CODE=DEADLINE_EXCEEDED")
+@@ -253 +284 @@
+-			return nil, result.err
++			return nil, false, result.err
+@@ -274,8 +305,7 @@
+-		for _, message := range messageList {
+-			messageView := fromProtobuf_MessageView2(message, messageQueue, deliveryTimestamp)
+-			messageViewList = append(messageViewList, messageView)
+-		}
+-		if status.GetCode() == v2.Code_OK {
+-			return messageViewList, nil
+-		} else {
+-			return nil, &ErrRpcStatus{
++		if status.GetCode() != v2.Code_OK {
++			// This specific legacy RocketMQ failure occurs before a message is
++			// dequeued. Require a single status frame before allowing any retry.
++			missingSettings := len(result.responses) == 1 &&
++				status.GetCode() == v2.Code_INTERNAL_SERVER_ERROR &&
++				status.GetMessage() == missingReceiveSettings
++			return nil, missingSettings, &ErrRpcStatus{
+@@ -285,0 +316,4 @@
++		for _, message := range messageList {
++			messageViewList = append(messageViewList, fromProtobuf_MessageView2(message, messageQueue, deliveryTimestamp))
++		}
++		return messageViewList, false, nil

@@ -33,7 +33,7 @@ func retiredTelemetrySession(t *testing.T) (*defaultClientSession, *MockClientMa
 	producer.cli.clientManager = manager
 	old := &recordedTelemetry{}
 	session := &defaultClientSession{cli: producer.cli, endpoints: producer.cli.accessPoint, observer: old}
-	session.release()
+	session.release(old)
 	if !old.closed {
 		t.Fatal("retired stream was not closed")
 	}
