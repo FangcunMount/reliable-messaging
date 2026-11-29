@@ -99,7 +99,12 @@ func TestReceiveWaitsForRegisteredSettingsAfterMissingSettings(t *testing.T) {
 	if err := session.publish(sc.cli.Sign(context.Background()), sc.cli.getSettingsCommand()); err != nil {
 		t.Fatal(err)
 	}
-	sc.cli.inited.Store(true)
+	if err := session.handleTelemetryCommand(original, &v2.TelemetryCommand{
+		Status:  &v2.Status{Code: v2.Code_OK},
+		Command: &v2.TelemetryCommand_Settings{Settings: sc.cli.getSettingsCommand().GetSettings()},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		close(sc.cli.done)
 		select {
@@ -206,6 +211,106 @@ func TestReceiveDoesNotRetryAmbiguousFailure(t *testing.T) {
 			var rpcErr *ErrRpcStatus
 			if !errors.As(err, &rpcErr) || rpcErr.Code != int32(v2.Code_INTERNAL_SERVER_ERROR) {
 				t.Fatalf("unexpected receive result: %v", err)
+			}
+		})
+	}
+}
+
+func TestReceiveTimeoutKeepsPendingTelemetry(t *testing.T) {
+	session, manager := retiredTelemetrySession(t)
+	replacement := &recordedTelemetry{}
+	manager.EXPECT().Telemetry(gomock.Any(), session.endpoints, session.timeout).Return(replacement, nil)
+	if err := session.reopenWithSettings(); err != nil {
+		t.Fatal(err)
+	}
+	// Receive started while this stream had sent but not confirmed Settings.
+	snapshot := session.confirmedRegistration.Load()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if session.recoverReceiveSettings(ctx, snapshot) {
+		t.Fatal("received confirmation before the Broker responded")
+	}
+	if replacement.closed || session.observer != replacement {
+		t.Fatal("a Receive that overlapped Settings registration retired the pending stream")
+	}
+}
+
+func TestReceiveReusesRegistrationConfirmedDuringItsFirstAttempt(t *testing.T) {
+	session, manager := retiredTelemetrySession(t)
+	replacement := &recordedTelemetry{}
+	manager.EXPECT().Telemetry(gomock.Any(), session.endpoints, session.timeout).Return(replacement, nil)
+	if err := session.reopenWithSettings(); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := session.confirmedRegistration.Load()
+	reply := &v2.TelemetryCommand{
+		Status:  &v2.Status{Code: v2.Code_OK},
+		Command: &v2.TelemetryCommand_Settings{Settings: serverProducerSettings(2)},
+	}
+	if err := session.handleTelemetryCommand(replacement, reply); err != nil {
+		t.Fatal(err)
+	}
+	// The legacy failure was sent before that confirmation and is delivered late.
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if !session.recoverReceiveSettings(ctx, snapshot) || replacement.closed {
+		t.Fatal("a late Receive failure discarded an already-confirmed replacement")
+	}
+}
+
+func TestReceiveIsNotBlockedByTelemetrySend(t *testing.T) {
+	sc, manager, queue := fixtureRecoveryConsumer(t)
+	session := &defaultClientSession{cli: sc.cli, endpoints: sc.cli.accessPoint}
+	sc.cli.endpointsTelemetryClientTable[utils.EndpointsToString(session.endpoints)] = session
+	manager.EXPECT().ReceiveMessage(gomock.Any(), queue.GetBroker().GetEndpoints(), gomock.Any()).Return(
+		&fixtureReceiveStream{responses: []*v2.ReceiveMessageResponse{fixtureStatus(v2.Code_OK, "")}}, nil)
+	session.observerLock.Lock()
+	result := make(chan error, 1)
+	go func() {
+		_, err := sc.receiveMessage(context.Background(), &v2.ReceiveMessageRequest{}, queue, time.Second)
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		session.observerLock.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(250 * time.Millisecond):
+		session.observerLock.Unlock()
+		<-result
+		t.Fatal("healthy Receive waited for the telemetry writer")
+	}
+}
+
+func TestReceiveRecoveryEndsWhileTelemetryWriterIsBusy(t *testing.T) {
+	for _, scenario := range []struct {
+		name string
+		stop func(*defaultClientSession, context.CancelFunc)
+	}{
+		{"caller canceled", func(_ *defaultClientSession, cancel context.CancelFunc) { cancel() }},
+		{"client stopped", func(session *defaultClientSession, _ context.CancelFunc) { close(session.cli.done) }},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			session, _ := retiredTelemetrySession(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			session.observerLock.Lock()
+			result := make(chan bool, 1)
+			go func() { result <- session.recoverReceiveSettings(ctx, nil) }()
+			// Give the recovery call time to encounter the occupied writer lock.
+			time.Sleep(30 * time.Millisecond)
+			scenario.stop(session, cancel)
+			select {
+			case recovered := <-result:
+				session.observerLock.Unlock()
+				if recovered || session.registration != nil {
+					t.Fatal("stopped Receive started or confirmed a replacement stream")
+				}
+			case <-time.After(250 * time.Millisecond):
+				session.observerLock.Unlock()
+				<-result
+				t.Fatal("stopped Receive waited for the telemetry writer")
 			}
 		})
 	}

@@ -233,7 +233,7 @@ func (sc *defaultSimpleConsumer) receiveMessage(ctx context.Context, request *v2
 	session := sc.cli.findDefaultClientSession(target)
 	var registration *telemetryRegistration
 	if session != nil {
-		registration = session.currentRegistration()
+		registration = session.confirmedRegistration.Load()
 	}
 	messages, missingSettings, err := sc.receiveMessageOnce(ctx, request, messageQueue)
 	if !missingSettings || ctx.Err() != nil {

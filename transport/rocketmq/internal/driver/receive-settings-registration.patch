@@ -1,16 +1,31 @@
 --- a/client.go
 +++ b/client.go
-@@ -53,0 +54,5 @@
+@@ -27,0 +28 @@
++	stdatomic "sync/atomic"
+@@ -53,0 +55,4 @@
 +type telemetryRegistration struct {
-+	done       chan struct{}
-+	registered bool // guarded by observerLock
++	done chan struct{} // closed when confirmed or retired
 +}
 +
-@@ -58,0 +64 @@
-+	registration     *telemetryRegistration
-@@ -61 +66,0 @@
+@@ -55,8 +60,9 @@
+-	endpoints        *v2.Endpoints
+-	observer         v2.MessagingService_TelemetryClient
+-	observerLock     sync.RWMutex
+-	settingsPending  bool // guarded by observerLock
+-	cli              *defaultClient
+-	timeout          time.Duration
 -	recovering       bool
-@@ -71,4 +76,3 @@
+-	recoveryWaitTime time.Duration `default:"5s"`
++	endpoints             *v2.Endpoints
++	observer              v2.MessagingService_TelemetryClient
++	observerLock          sync.RWMutex
++	settingsPending       bool // guarded by observerLock
++	registration          *telemetryRegistration
++	confirmedRegistration stdatomic.Pointer[telemetryRegistration]
++	cli                   *defaultClient
++	timeout               time.Duration
++	recoveryWaitTime      time.Duration `default:"5s"`
+@@ -71,4 +77,3 @@
 -		endpoints:  endpoints,
 -		cli:        cli,
 -		timeout:    365 * 24 * time.Hour,
@@ -18,45 +33,46 @@
 +		endpoints: endpoints,
 +		cli:       cli,
 +		timeout:   365 * 24 * time.Hour,
-@@ -97,2 +101,2 @@
+@@ -97,2 +102,2 @@
 -func (cs *defaultClientSession) _execute_server_telemetry_command(command *v2.TelemetryCommand) {
 -	err := cs.handleTelemetryCommand(command)
 +func (cs *defaultClientSession) _execute_server_telemetry_command(observer v2.MessagingService_TelemetryClient, command *v2.TelemetryCommand) {
 +	err := cs.handleTelemetryCommand(observer, command)
-@@ -110,0 +115 @@
+@@ -110,0 +116 @@
 +		var recoveringObserver v2.MessagingService_TelemetryClient
-@@ -138 +143 @@
+@@ -138 +144 @@
 -				if !cs.recovering {
 +				if recoveringObserver != observer {
-@@ -146 +151 @@
+@@ -146 +152 @@
 -					cs.recovering = true
 +					recoveringObserver = observer
-@@ -150,2 +155,2 @@
+@@ -150,2 +156,2 @@
 -					cs.release()
 -					cs.recovering = false
 +					cs.release(observer)
 +					recoveringObserver = nil
-@@ -156 +161 @@
+@@ -156 +162 @@
 -			if cs.recovering {
 +			if recoveringObserver == observer {
-@@ -160 +165 @@
+@@ -160 +166 @@
 -				if err == nil && hearbeat_response.Status.Code == v2.Code_OK {
 +				if err == nil && hearbeat_response.GetStatus().GetCode() == v2.Code_OK {
-@@ -164 +169,3 @@
+@@ -164 +170,3 @@
 -					cs.release()
 +					cs.release(observer)
 +					recoveringObserver = nil
 +					continue
-@@ -166 +173 @@
+@@ -166,3 +174,3 @@
 -				cs.recovering = false
-+				recoveringObserver = nil
-@@ -168 +175 @@
+-			}
 -			cs._execute_server_telemetry_command(response)
++				recoveringObserver = nil
++			}
 +			cs._execute_server_telemetry_command(observer, response)
-@@ -172 +179 @@
+@@ -172 +180 @@
 -func (cs *defaultClientSession) handleTelemetryCommand(response *v2.TelemetryCommand) error {
 +func (cs *defaultClientSession) handleTelemetryCommand(observer v2.MessagingService_TelemetryClient, response *v2.TelemetryCommand) error {
-@@ -179 +186,13 @@
+@@ -179 +187,13 @@
 -		cs.cli.onSettingsCommand(cs.endpoints, c.Settings)
 +		cs.observerLock.Lock()
 +		defer cs.observerLock.Unlock()
@@ -67,45 +83,65 @@
 +			return err
 +		}
 +		// RocketMQ registers the client before returning the successful Settings frame.
-+		if response.GetStatus() != nil && response.GetStatus().GetCode() == v2.Code_OK && !cs.registration.registered {
-+			cs.registration.registered = true
++		if response.GetStatus() != nil && response.GetStatus().GetCode() == v2.Code_OK && cs.confirmedRegistration.Load() != cs.registration {
++			cs.confirmedRegistration.Store(cs.registration)
 +			close(cs.registration.done)
 +		}
-@@ -195 +214 @@
+@@ -195 +215 @@
 -func (cs *defaultClientSession) release() {
 +func (cs *defaultClientSession) release(observer v2.MessagingService_TelemetryClient) {
-@@ -197,0 +217,6 @@
+@@ -197,0 +218,7 @@
 +	if observer != nil && cs.observer == observer {
 +		cs.releaseLocked()
 +	}
 +}
 +
 +func (cs *defaultClientSession) releaseLocked() {
-@@ -200,0 +226,3 @@
-+	if cs.registration != nil && !cs.registration.registered {
++	confirmed := cs.confirmedRegistration.Swap(nil)
+@@ -200,0 +228,3 @@
++	if cs.registration != nil && cs.registration != confirmed {
 +		close(cs.registration.done)
 +	}
-@@ -201,0 +230 @@
+@@ -201,0 +232 @@
 +	cs.registration = nil
-@@ -203,0 +233,44 @@
+@@ -203,0 +235,63 @@
 +
-+func (cs *defaultClientSession) currentRegistration() *telemetryRegistration {
-+	cs.observerLock.RLock()
-+	defer cs.observerLock.RUnlock()
-+	return cs.registration
++func (cs *defaultClientSession) lockObserverForRecovery(ctx context.Context) bool {
++	if !cs.observerLock.TryLock() {
++		// A Telemetry Send can hold the writer lock while waiting for transport.
++		// Only the pre-dequeue recovery path waits, bounded by the Receive deadline.
++		retry := time.NewTicker(10 * time.Millisecond)
++		defer retry.Stop()
++		for {
++			select {
++			case <-ctx.Done():
++				return false
++			case <-cs.cli.done:
++				return false
++			case <-retry.C:
++			}
++			if cs.observerLock.TryLock() {
++				break
++			}
++		}
++	}
++	select {
++	case <-ctx.Done():
++	case <-cs.cli.done:
++	default:
++		return true
++	}
++	cs.observerLock.Unlock()
++	return false
 +}
 +
 +func (cs *defaultClientSession) recoverReceiveSettings(ctx context.Context, previous *telemetryRegistration) bool {
-+	select {
-+	case <-ctx.Done():
++	if !cs.lockObserverForRecovery(ctx) {
 +		return false
-+	case <-cs.cli.done:
-+		return false
-+	default:
 +	}
-+	cs.observerLock.Lock()
-+	// Concurrent receives that saw the same broken stream share its replacement.
-+	if cs.observer != nil && cs.registration == previous {
++	// Invalidate only a stream that was already confirmed when Receive began.
++	// A Receive racing registration shares the result of the in-flight Settings.
++	if previous != nil && cs.registration == previous {
 +		cs.releaseLocked()
 +	}
 +	if cs.registration == nil {
@@ -121,29 +157,29 @@
 +	case <-cs.cli.done:
 +		return false
 +	case <-registration.done:
-+		cs.observerLock.RLock()
-+		defer cs.observerLock.RUnlock()
 +		select {
++		case <-ctx.Done():
++			return false
 +		case <-cs.cli.done:
 +			return false
 +		default:
-+			return cs.registration == registration && registration.registered
++			return cs.confirmedRegistration.Load() == registration
 +		}
 +	}
 +}
 +
-@@ -245,0 +319,3 @@
+@@ -245,0 +340,3 @@
 +	if cs.registration == nil {
 +		cs.registration = &telemetryRegistration{done: make(chan struct{})}
 +	}
-@@ -331,0 +408,6 @@
+@@ -331,0 +429,6 @@
 +func (cli *defaultClient) findDefaultClientSession(target string) *defaultClientSession {
 +	cli.endpointsTelemetryClientsLock.RLock()
 +	defer cli.endpointsTelemetryClientsLock.RUnlock()
 +	return cli.endpointsTelemetryClientTable[target]
 +}
 +
-@@ -333,4 +415 @@
+@@ -333,4 +436 @@
 -	cli.endpointsTelemetryClientsLock.RLock()
 -	tc, ok := cli.endpointsTelemetryClientTable[target]
 -	cli.endpointsTelemetryClientsLock.RUnlock()
@@ -175,7 +211,7 @@
 +	session := sc.cli.findDefaultClientSession(target)
 +	var registration *telemetryRegistration
 +	if session != nil {
-+		registration = session.currentRegistration()
++		registration = session.confirmedRegistration.Load()
 +	}
 +	messages, missingSettings, err := sc.receiveMessageOnce(ctx, request, messageQueue)
 +	if !missingSettings || ctx.Err() != nil {
