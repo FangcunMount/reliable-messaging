@@ -151,13 +151,25 @@
 +	if tc := cli.findDefaultClientSession(target); tc != nil {
 --- a/simple_consumer.go
 +++ b/simple_consumer.go
-@@ -212,0 +213,3 @@
+@@ -212,0 +213,15 @@
 +// RocketMQ 5.5.1 dereferences missing Settings before validating or popping the queue.
 +const missingReceiveSettings = `Cannot invoke "apache.rocketmq.v2.Settings.getClientType()" because "settings" is null. NullPointerException. org.apache.rocketmq.proxy.grpc.v2.consumer.ReceiveMessageActivity.receiveMessage(ReceiveMessageActivity.java:67)`
 +
-@@ -214 +216,0 @@
++func isMissingReceiveSettings(frames []*v2.ReceiveMessageResponse) bool {
++	// ReceiveMessageResponseStreamWriter appends a delivery timestamp to error streams.
++	if len(frames) == 2 && frames[1].GetDeliveryTimestamp() != nil {
++		frames = frames[:1]
++	}
++	if len(frames) != 1 {
++		return false
++	}
++	status := frames[0].GetStatus()
++	return status.GetCode() == v2.Code_INTERNAL_SERVER_ERROR && status.GetMessage() == missingReceiveSettings
++}
++
+@@ -214 +228,0 @@
 -	ctx = sc.cli.Sign(ctx)
-@@ -216,0 +219,29 @@
+@@ -216,0 +231,29 @@
 +
 +	target := utils.EndpointsToString(messageQueue.GetBroker().GetEndpoints())
 +	session := sc.cli.findDefaultClientSession(target)
@@ -187,16 +199,16 @@
 +
 +func (sc *defaultSimpleConsumer) receiveMessageOnce(ctx context.Context, request *v2.ReceiveMessageRequest, messageQueue *v2.MessageQueue) ([]*MessageView, bool, error) {
 +	ctx = sc.cli.Sign(ctx)
-@@ -220 +251 @@
+@@ -220 +263 @@
 -		return nil, err
 +		return nil, false, err
-@@ -250 +281 @@
+@@ -250 +293 @@
 -		return nil, fmt.Errorf("[error] CODE=DEADLINE_EXCEEDED")
 +		return nil, false, fmt.Errorf("[error] CODE=DEADLINE_EXCEEDED")
-@@ -253 +284 @@
+@@ -253 +296 @@
 -			return nil, result.err
 +			return nil, false, result.err
-@@ -274,8 +305,7 @@
+@@ -274,8 +317,2 @@
 -		for _, message := range messageList {
 -			messageView := fromProtobuf_MessageView2(message, messageQueue, deliveryTimestamp)
 -			messageViewList = append(messageViewList, messageView)
@@ -206,13 +218,8 @@
 -		} else {
 -			return nil, &ErrRpcStatus{
 +		if status.GetCode() != v2.Code_OK {
-+			// This specific legacy RocketMQ failure occurs before a message is
-+			// dequeued. Require a single status frame before allowing any retry.
-+			missingSettings := len(result.responses) == 1 &&
-+				status.GetCode() == v2.Code_INTERNAL_SERVER_ERROR &&
-+				status.GetMessage() == missingReceiveSettings
-+			return nil, missingSettings, &ErrRpcStatus{
-@@ -285,0 +316,4 @@
++			return nil, isMissingReceiveSettings(result.responses), &ErrRpcStatus{
+@@ -285,0 +323,4 @@
 +		for _, message := range messageList {
 +			messageViewList = append(messageViewList, fromProtobuf_MessageView2(message, messageQueue, deliveryTimestamp))
 +		}

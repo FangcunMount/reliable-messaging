@@ -213,6 +213,18 @@ func (sc *defaultSimpleConsumer) GetGroupName() string {
 // RocketMQ 5.5.1 dereferences missing Settings before validating or popping the queue.
 const missingReceiveSettings = `Cannot invoke "apache.rocketmq.v2.Settings.getClientType()" because "settings" is null. NullPointerException. org.apache.rocketmq.proxy.grpc.v2.consumer.ReceiveMessageActivity.receiveMessage(ReceiveMessageActivity.java:67)`
 
+func isMissingReceiveSettings(frames []*v2.ReceiveMessageResponse) bool {
+	// ReceiveMessageResponseStreamWriter appends a delivery timestamp to error streams.
+	if len(frames) == 2 && frames[1].GetDeliveryTimestamp() != nil {
+		frames = frames[:1]
+	}
+	if len(frames) != 1 {
+		return false
+	}
+	status := frames[0].GetStatus()
+	return status.GetCode() == v2.Code_INTERNAL_SERVER_ERROR && status.GetMessage() == missingReceiveSettings
+}
+
 func (sc *defaultSimpleConsumer) receiveMessage(ctx context.Context, request *v2.ReceiveMessageRequest, messageQueue *v2.MessageQueue, timeout time.Duration) ([]*MessageView, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -303,12 +315,7 @@ func (sc *defaultSimpleConsumer) receiveMessageOnce(ctx context.Context, request
 			}
 		}
 		if status.GetCode() != v2.Code_OK {
-			// This specific legacy RocketMQ failure occurs before a message is
-			// dequeued. Require a single status frame before allowing any retry.
-			missingSettings := len(result.responses) == 1 &&
-				status.GetCode() == v2.Code_INTERNAL_SERVER_ERROR &&
-				status.GetMessage() == missingReceiveSettings
-			return nil, missingSettings, &ErrRpcStatus{
+			return nil, isMissingReceiveSettings(result.responses), &ErrRpcStatus{
 				Code:    int32(status.GetCode()),
 				Message: status.GetMessage(),
 			}

@@ -11,6 +11,7 @@ import (
 	"github.com/apache/rocketmq-clients/golang/v5/pkg/utils"
 	v2 "github.com/apache/rocketmq-clients/golang/v5/protocol/v2"
 	"github.com/golang/mock/gomock"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const fixtureMissingSettings = `Cannot invoke "apache.rocketmq.v2.Settings.getClientType()" because "settings" is null. NullPointerException. org.apache.rocketmq.proxy.grpc.v2.consumer.ReceiveMessageActivity.receiveMessage(ReceiveMessageActivity.java:67)`
@@ -122,7 +123,10 @@ func TestReceiveWaitsForRegisteredSettingsAfterMissingSettings(t *testing.T) {
 			func(ctx context.Context, _ *v2.Endpoints, _ *v2.ReceiveMessageRequest) (v2.MessagingService_ReceiveMessageClient, error) {
 				deadline, _ := ctx.Deadline()
 				firstDeadline <- deadline
-				return &fixtureReceiveStream{responses: []*v2.ReceiveMessageResponse{fixtureStatus(v2.Code_INTERNAL_SERVER_ERROR, fixtureMissingSettings)}}, nil
+				return &fixtureReceiveStream{responses: []*v2.ReceiveMessageResponse{
+					fixtureStatus(v2.Code_INTERNAL_SERVER_ERROR, fixtureMissingSettings),
+					{Content: &v2.ReceiveMessageResponse_DeliveryTimestamp{DeliveryTimestamp: timestamppb.Now()}},
+				}}, nil
 			}),
 		manager.EXPECT().Telemetry(gomock.Any(), session.endpoints, gomock.Any()).Return(replacement, nil),
 		manager.EXPECT().ReceiveMessage(gomock.Any(), endpoints, request).DoAndReturn(

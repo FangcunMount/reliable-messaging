@@ -85,7 +85,7 @@
     "rpc_client.go": "2a3b6fbcead76c2783eec328ae2a5780ce764cf84bffbadb33c5abfa9377f326",
     "rpc_client_mock.go": "4c8c6d6af3576fe62824f9759948f5a85dde38ee5c7148c7f81e6a0d04006619",
     "rpc_client_options.go": "485f4368467c18a31344318f60d98dde43f2044d4493192857ec6f53459705d8",
-    "simple_consumer.go": "a7c49531b75a4dd28942ef613caf0c7d890e6881e44abb0e8b5bb1d03f8bfa16",
+    "simple_consumer.go": "41dd7f6ace45e683016182c951dcbd1fd9821c9bce11a5eda11e3a77543d6782",
     "simple_consumer_options.go": "d24c4def53f00b324eb4cea6d498d87e2127f0f65d20ce1e0c48a116aca88f72",
     "simple_thread_pool.go": "f6e3ec76238822539484d9c0c96b3761741d8adf979f6bf46616012dcf42bd64",
     "trace.go": "1a480254170cb1d09533ce00e6e696d6868189e560115d5108a28dd8efb3cdf9",
