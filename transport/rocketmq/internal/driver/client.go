@@ -55,6 +55,7 @@ type defaultClientSession struct {
 	endpoints        *v2.Endpoints
 	observer         v2.MessagingService_TelemetryClient
 	observerLock     sync.RWMutex
+	settingsPending  bool // guarded by observerLock
 	cli              *defaultClient
 	timeout          time.Duration
 	recovering       bool
@@ -107,7 +108,6 @@ func (cs *defaultClientSession) startUp() {
 	cs.cli.sessionWG.Add(1)
 	go func() {
 		defer cs.cli.sessionWG.Done()
-		restoreSettings := false
 		for {
 			select {
 			case <-cs.cli.done:
@@ -116,20 +116,12 @@ func (cs *defaultClientSession) startUp() {
 			}
 			observer, acquired := cs._acquire_observer()
 			if !acquired {
-				if restoreSettings {
-					select {
-					case <-cs.cli.done:
-						return
-					default:
-					}
-					if err := cs.reopenWithSettings(); err != nil {
-						cs.cli.log.Infof("Telemetry settings recovery failed: %v", err)
-					}
+				if err := cs.reopenWithSettings(); err != nil {
+					cs.cli.log.Infof("Telemetry settings recovery failed: %v", err)
 				}
 				continue
 			}
 
-			restoreSettings = false
 			response, err := observer.Recv()
 			if err != nil {
 				// If the client has not yet initialized, propagate the error to startUp() so it can
@@ -156,7 +148,6 @@ func (cs *defaultClientSession) startUp() {
 					// we are recovering but we failed to read the message again, resetting observer
 					cs.cli.log.Infof("Failed to recover, err=%v", err)
 					cs.release()
-					restoreSettings = true
 					cs.recovering = false
 				}
 				continue
@@ -171,7 +162,6 @@ func (cs *defaultClientSession) startUp() {
 				} else {
 					cs.cli.log.Errorf("Failed to recover, Some of the servers are unhealthy, Heartbeat err=%w", err)
 					cs.release()
-					restoreSettings = true
 				}
 				cs.recovering = false
 			}
@@ -209,26 +199,19 @@ func (cs *defaultClientSession) release() {
 		cs.cli.log.Errorf("release defaultClientSession err=%v", err)
 	}
 	cs.observer = nil
+	cs.settingsPending = true
 }
 func (cs *defaultClientSession) publish(ctx context.Context, common *v2.TelemetryCommand) error {
-	var err error
-
-	f0 := func() (bool, error) {
-		cs.observerLock.RLock()
-		defer cs.observerLock.RUnlock()
-		if cs.observer != nil {
-			return true, cs.observer.Send(common)
-		}
-		return false, nil
-	}
-	over, err := f0()
-	if over {
-		return err
-	}
-
 	cs.observerLock.Lock()
 	defer cs.observerLock.Unlock()
 	if cs.observer != nil {
+		return cs.observer.Send(common)
+	}
+	if cs.settingsPending && common.GetSettings() == nil {
+		// A reply can open the next stream before the receive loop retries.
+		if err := cs.openObserverLocked(ctx, cs.cli.getSettingsCommand()); err != nil {
+			return err
+		}
 		return cs.observer.Send(common)
 	}
 	return cs.openObserverLocked(ctx, common)
@@ -237,8 +220,13 @@ func (cs *defaultClientSession) publish(ctx context.Context, common *v2.Telemetr
 func (cs *defaultClientSession) reopenWithSettings() error {
 	cs.observerLock.Lock()
 	defer cs.observerLock.Unlock()
-	if cs.observer != nil {
+	if cs.observer != nil || !cs.settingsPending {
 		return nil
+	}
+	select {
+	case <-cs.cli.done:
+		return nil
+	default:
 	}
 	ctx := cs.cli.Sign(context.Background())
 	return cs.openObserverLocked(ctx, cs.cli.getSettingsCommand())
@@ -250,8 +238,13 @@ func (cs *defaultClientSession) openObserverLocked(ctx context.Context, command 
 	if err != nil {
 		return err
 	}
+	if err = observer.Send(command); err != nil {
+		_ = observer.CloseSend()
+		return err
+	}
 	cs.observer = observer
-	return observer.Send(command)
+	cs.settingsPending = false
+	return nil
 }
 
 type NewClientFunc func(*Config, ...ClientOption) (Client, error)
