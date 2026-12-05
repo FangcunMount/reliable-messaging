@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	stdatomic "sync/atomic"
 	"time"
 
 	innerMD "github.com/apache/rocketmq-clients/golang/v5/metadata"
@@ -51,14 +52,20 @@ type isClient interface {
 	onVerifyMessageCommand(endpoints *v2.Endpoints, command *v2.VerifyMessageCommand) error
 	IsEndpointUpdated() bool
 }
+type telemetryRegistration struct {
+	done chan struct{} // closed when confirmed or retired
+}
+
 type defaultClientSession struct {
-	endpoints        *v2.Endpoints
-	observer         v2.MessagingService_TelemetryClient
-	observerLock     sync.RWMutex
-	cli              *defaultClient
-	timeout          time.Duration
-	recovering       bool
-	recoveryWaitTime time.Duration `default:"5s"`
+	endpoints             *v2.Endpoints
+	observer              v2.MessagingService_TelemetryClient
+	observerLock          sync.RWMutex
+	settingsPending       bool // guarded by observerLock
+	registration          *telemetryRegistration
+	confirmedRegistration stdatomic.Pointer[telemetryRegistration]
+	cli                   *defaultClient
+	timeout               time.Duration
+	recoveryWaitTime      time.Duration `default:"5s"`
 }
 
 func NewDefaultClientSession(target string, cli *defaultClient) (*defaultClientSession, error) {
@@ -67,10 +74,9 @@ func NewDefaultClientSession(target string, cli *defaultClient) (*defaultClientS
 		return nil, err
 	}
 	cs := &defaultClientSession{
-		endpoints:  endpoints,
-		cli:        cli,
-		timeout:    365 * 24 * time.Hour,
-		recovering: false,
+		endpoints: endpoints,
+		cli:       cli,
+		timeout:   365 * 24 * time.Hour,
 	}
 	cs.startUp()
 	return cs, nil
@@ -93,8 +99,8 @@ func (cs *defaultClientSession) _acquire_observer() (v2.MessagingService_Telemet
 
 }
 
-func (cs *defaultClientSession) _execute_server_telemetry_command(command *v2.TelemetryCommand) {
-	err := cs.handleTelemetryCommand(command)
+func (cs *defaultClientSession) _execute_server_telemetry_command(observer v2.MessagingService_TelemetryClient, command *v2.TelemetryCommand) {
+	err := cs.handleTelemetryCommand(observer, command)
 	if err != nil {
 		cs.cli.log.Errorf("telemetryCommand recv err=%w", err)
 	} else {
@@ -107,15 +113,18 @@ func (cs *defaultClientSession) startUp() {
 	cs.cli.sessionWG.Add(1)
 	go func() {
 		defer cs.cli.sessionWG.Done()
+		var recoveringObserver v2.MessagingService_TelemetryClient
 		for {
 			select {
 			case <-cs.cli.done:
 				return
 			default:
 			}
-			// ensure that observer is present, if not wait for it to be regenerated on publish.
-			observer, acquired_observer := cs._acquire_observer()
-			if !acquired_observer {
+			observer, acquired := cs._acquire_observer()
+			if !acquired {
+				if err := cs.reopenWithSettings(); err != nil {
+					cs.cli.log.Infof("Telemetry settings recovery failed: %v", err)
+				}
 				continue
 			}
 
@@ -132,7 +141,7 @@ func (cs *defaultClientSession) startUp() {
 					return
 				}
 				// we are recovering
-				if !cs.recovering {
+				if recoveringObserver != observer {
 					cs.cli.log.Infof("Encountered error while receiving TelemetryCommand, trying to recover, err=%v", err)
 					// we wait five seconds to give time for the transmission error to be resolved externally before we attempt to read the message again.
 					select {
@@ -140,40 +149,54 @@ func (cs *defaultClientSession) startUp() {
 						return
 					case <-time.After(cs.recoveryWaitTime):
 					}
-					cs.recovering = true
+					recoveringObserver = observer
 				} else {
 					// we are recovering but we failed to read the message again, resetting observer
 					cs.cli.log.Infof("Failed to recover, err=%v", err)
-					cs.release()
-					cs.recovering = false
+					cs.release(observer)
+					recoveringObserver = nil
 				}
 				continue
 			}
 			// at this point we received the message and must confirm that the sender is healthy
-			if cs.recovering {
+			if recoveringObserver == observer {
 				// we don't know which server sent the request so we must check that each of the servers is healthy.
 				// we assume that the list of the servers hasn't changed, so the server that sent the message is still present.
 				hearbeat_response, err := cs.cli.clientManager.HeartBeat(context.TODO(), cs.endpoints, &v2.HeartbeatRequest{}, 10*time.Second)
-				if err == nil && hearbeat_response.Status.Code == v2.Code_OK {
+				if err == nil && hearbeat_response.GetStatus().GetCode() == v2.Code_OK {
 					cs.cli.log.Info("Managed to recover")
 				} else {
 					cs.cli.log.Errorf("Failed to recover, Some of the servers are unhealthy, Heartbeat err=%w", err)
-					cs.release()
+					cs.release(observer)
+					recoveringObserver = nil
+					continue
 				}
-				cs.recovering = false
+				recoveringObserver = nil
 			}
-			cs._execute_server_telemetry_command(response)
+			cs._execute_server_telemetry_command(observer, response)
 		}
 	}()
 }
-func (cs *defaultClientSession) handleTelemetryCommand(response *v2.TelemetryCommand) error {
+func (cs *defaultClientSession) handleTelemetryCommand(observer v2.MessagingService_TelemetryClient, response *v2.TelemetryCommand) error {
 	command := response.GetCommand()
 	if command == nil {
 		return fmt.Errorf("handleTelemetryCommand err = Command is nil")
 	}
 	switch c := command.(type) {
 	case *v2.TelemetryCommand_Settings:
-		cs.cli.onSettingsCommand(cs.endpoints, c.Settings)
+		cs.observerLock.Lock()
+		defer cs.observerLock.Unlock()
+		if cs.observer != observer {
+			return nil
+		}
+		if err := cs.cli.onSettingsCommand(cs.endpoints, c.Settings); err != nil {
+			return err
+		}
+		// RocketMQ registers the client before returning the successful Settings frame.
+		if response.GetStatus() != nil && response.GetStatus().GetCode() == v2.Code_OK && cs.confirmedRegistration.Load() != cs.registration {
+			cs.confirmedRegistration.Store(cs.registration)
+			close(cs.registration.done)
+		}
 	case *v2.TelemetryCommand_RecoverOrphanedTransactionCommand:
 		cs.cli.onRecoverOrphanedTransactionCommand(cs.endpoints, c.RecoverOrphanedTransactionCommand)
 	case *v2.TelemetryCommand_VerifyMessageCommand:
@@ -189,41 +212,136 @@ func (cs *defaultClientSession) handleTelemetryCommand(response *v2.TelemetryCom
 	}
 	return nil
 }
-func (cs *defaultClientSession) release() {
+func (cs *defaultClientSession) release(observer v2.MessagingService_TelemetryClient) {
 	cs.observerLock.Lock()
 	defer cs.observerLock.Unlock()
+	if observer != nil && cs.observer == observer {
+		cs.releaseLocked()
+	}
+}
+
+func (cs *defaultClientSession) releaseLocked() {
+	confirmed := cs.confirmedRegistration.Swap(nil)
 	if err := cs.observer.CloseSend(); err != nil {
 		cs.cli.log.Errorf("release defaultClientSession err=%v", err)
 	}
+	if cs.registration != nil && cs.registration != confirmed {
+		close(cs.registration.done)
+	}
 	cs.observer = nil
+	cs.registration = nil
+	cs.settingsPending = true
 }
-func (cs *defaultClientSession) publish(ctx context.Context, common *v2.TelemetryCommand) error {
-	var err error
 
-	f0 := func() (bool, error) {
-		cs.observerLock.RLock()
-		defer cs.observerLock.RUnlock()
-		if cs.observer != nil {
-			return true, cs.observer.Send(common)
+func (cs *defaultClientSession) lockObserverForRecovery(ctx context.Context) bool {
+	if !cs.observerLock.TryLock() {
+		// A Telemetry Send can hold the writer lock while waiting for transport.
+		// Only the pre-dequeue recovery path waits, bounded by the Receive deadline.
+		retry := time.NewTicker(10 * time.Millisecond)
+		defer retry.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return false
+			case <-cs.cli.done:
+				return false
+			case <-retry.C:
+			}
+			if cs.observerLock.TryLock() {
+				break
+			}
 		}
-		return false, nil
 	}
-	over, err := f0()
-	if over {
-		return err
+	select {
+	case <-ctx.Done():
+	case <-cs.cli.done:
+	default:
+		return true
 	}
+	cs.observerLock.Unlock()
+	return false
+}
 
+func (cs *defaultClientSession) recoverReceiveSettings(ctx context.Context, previous *telemetryRegistration) bool {
+	if !cs.lockObserverForRecovery(ctx) {
+		return false
+	}
+	// Invalidate only a stream that was already confirmed when Receive began.
+	// A Receive racing registration shares the result of the in-flight Settings.
+	if previous != nil && cs.registration == previous {
+		cs.releaseLocked()
+	}
+	if cs.registration == nil {
+		cs.registration = &telemetryRegistration{done: make(chan struct{})}
+		cs.settingsPending = true
+	}
+	registration := cs.registration
+	cs.observerLock.Unlock()
+
+	select {
+	case <-ctx.Done():
+		return false
+	case <-cs.cli.done:
+		return false
+	case <-registration.done:
+		select {
+		case <-ctx.Done():
+			return false
+		case <-cs.cli.done:
+			return false
+		default:
+			return cs.confirmedRegistration.Load() == registration
+		}
+	}
+}
+
+func (cs *defaultClientSession) publish(ctx context.Context, common *v2.TelemetryCommand) error {
 	cs.observerLock.Lock()
 	defer cs.observerLock.Unlock()
-	if cs.observer == nil {
-		tc, err := cs.cli.clientManager.Telemetry(ctx, cs.endpoints, cs.timeout)
-		if err != nil {
+	if cs.observer != nil {
+		return cs.observer.Send(common)
+	}
+	if cs.settingsPending && common.GetSettings() == nil {
+		// A reply can open the next stream before the receive loop retries.
+		if err := cs.openObserverLocked(ctx, cs.cli.getSettingsCommand()); err != nil {
 			return err
 		}
-		cs.observer = tc
+		return cs.observer.Send(common)
 	}
-	err = cs.observer.Send(common)
-	return err
+	return cs.openObserverLocked(ctx, common)
+}
+
+func (cs *defaultClientSession) reopenWithSettings() error {
+	cs.observerLock.Lock()
+	defer cs.observerLock.Unlock()
+	if cs.observer != nil || !cs.settingsPending {
+		return nil
+	}
+	select {
+	case <-cs.cli.done:
+		return nil
+	default:
+	}
+	ctx := cs.cli.Sign(context.Background())
+	return cs.openObserverLocked(ctx, cs.cli.getSettingsCommand())
+}
+
+// openObserverLocked starts a telemetry exchange under the exclusive observer lock.
+func (cs *defaultClientSession) openObserverLocked(ctx context.Context, command *v2.TelemetryCommand) error {
+	observer, err := cs.cli.clientManager.Telemetry(ctx, cs.endpoints, cs.timeout)
+	if err != nil {
+		return err
+	}
+	if err = observer.Send(command); err != nil {
+		_ = observer.CloseSend()
+		return err
+	}
+	cs.observer = observer
+	if cs.registration == nil {
+		cs.registration = &telemetryRegistration{done: make(chan struct{})}
+	}
+	cs.settingsPending = false
+	return nil
 }
 
 type NewClientFunc func(*Config, ...ClientOption) (Client, error)
@@ -308,11 +426,14 @@ func (cli *defaultClient) GetClientID() string {
 	return cli.clientID
 }
 
-func (cli *defaultClient) getDefaultClientSession(target string) (*defaultClientSession, error) {
+func (cli *defaultClient) findDefaultClientSession(target string) *defaultClientSession {
 	cli.endpointsTelemetryClientsLock.RLock()
-	tc, ok := cli.endpointsTelemetryClientTable[target]
-	cli.endpointsTelemetryClientsLock.RUnlock()
-	if ok {
+	defer cli.endpointsTelemetryClientsLock.RUnlock()
+	return cli.endpointsTelemetryClientTable[target]
+}
+
+func (cli *defaultClient) getDefaultClientSession(target string) (*defaultClientSession, error) {
+	if tc := cli.findDefaultClientSession(target); tc != nil {
 		return tc, nil
 	}
 	cli.endpointsTelemetryClientsLock.Lock()

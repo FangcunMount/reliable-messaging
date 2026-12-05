@@ -1,0 +1,79 @@
+--- a/client.go
++++ b/client.go
+@@ -57,0 +58 @@
++	settingsPending  bool // guarded by observerLock
+@@ -116,3 +117,5 @@
+-			// ensure that observer is present, if not wait for it to be regenerated on publish.
+-			observer, acquired_observer := cs._acquire_observer()
+-			if !acquired_observer {
++			observer, acquired := cs._acquire_observer()
++			if !acquired {
++				if err := cs.reopenWithSettings(); err != nil {
++					cs.cli.log.Infof("Telemetry settings recovery failed: %v", err)
++				}
+@@ -198,0 +202 @@
++	cs.settingsPending = true
+@@ -201,15 +204,0 @@
+-	var err error
+-
+-	f0 := func() (bool, error) {
+-		cs.observerLock.RLock()
+-		defer cs.observerLock.RUnlock()
+-		if cs.observer != nil {
+-			return true, cs.observer.Send(common)
+-		}
+-		return false, nil
+-	}
+-	over, err := f0()
+-	if over {
+-		return err
+-	}
+-
+@@ -218,3 +207,6 @@
+-	if cs.observer == nil {
+-		tc, err := cs.cli.clientManager.Telemetry(ctx, cs.endpoints, cs.timeout)
+-		if err != nil {
++	if cs.observer != nil {
++		return cs.observer.Send(common)
++	}
++	if cs.settingsPending && common.GetSettings() == nil {
++		// A reply can open the next stream before the receive loop retries.
++		if err := cs.openObserverLocked(ctx, cs.cli.getSettingsCommand()); err != nil {
+@@ -223,4 +215,33 @@
+-		cs.observer = tc
+-	}
+-	err = cs.observer.Send(common)
+-	return err
++		return cs.observer.Send(common)
++	}
++	return cs.openObserverLocked(ctx, common)
++}
++
++func (cs *defaultClientSession) reopenWithSettings() error {
++	cs.observerLock.Lock()
++	defer cs.observerLock.Unlock()
++	if cs.observer != nil || !cs.settingsPending {
++		return nil
++	}
++	select {
++	case <-cs.cli.done:
++		return nil
++	default:
++	}
++	ctx := cs.cli.Sign(context.Background())
++	return cs.openObserverLocked(ctx, cs.cli.getSettingsCommand())
++}
++
++// openObserverLocked starts a telemetry exchange under the exclusive observer lock.
++func (cs *defaultClientSession) openObserverLocked(ctx context.Context, command *v2.TelemetryCommand) error {
++	observer, err := cs.cli.clientManager.Telemetry(ctx, cs.endpoints, cs.timeout)
++	if err != nil {
++		return err
++	}
++	if err = observer.Send(command); err != nil {
++		_ = observer.CloseSend()
++		return err
++	}
++	cs.observer = observer
++	cs.settingsPending = false
++	return nil

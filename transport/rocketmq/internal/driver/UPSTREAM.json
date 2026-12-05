@@ -48,10 +48,12 @@
     "settings-snapshot.patch",
     "meter-snapshot.patch",
     "recovery-receipt.patch",
-    "stable-input-rotation.patch"
+    "stable-input-rotation.patch",
+    "telemetry-settings-reconnect.patch",
+    "receive-settings-registration.patch"
   ],
   "patched_sha256": {
-    "client.go": "5fcf31e8d9b895cb8fce3f36e1a29b008716b77cafb5427c2ab996a72d598a4b",
+    "client.go": "c25d7994c3674ea67f5678a2b1429ce9a57e844af9694417ad2171e95e6790ec",
     "client_manager.go": "47d8110bd92821831c5f35ac18ca673eabc14cd99c2cbf4b1215dfd760677782",
     "client_manager_mock.go": "f60e472d5976e0ee2bd95edfc9103a658e6859ece93de038fedb5830c618997d",
     "client_mock.go": "06317cad9e81b3de1874f091a347f8826d2852b6972f7d21d8a66202316bf8f1",
@@ -83,7 +85,7 @@
     "rpc_client.go": "2a3b6fbcead76c2783eec328ae2a5780ce764cf84bffbadb33c5abfa9377f326",
     "rpc_client_mock.go": "4c8c6d6af3576fe62824f9759948f5a85dde38ee5c7148c7f81e6a0d04006619",
     "rpc_client_options.go": "485f4368467c18a31344318f60d98dde43f2044d4493192857ec6f53459705d8",
-    "simple_consumer.go": "16760d5e44954273db3b13d41b72084d230094a9ee76e2167025d9d9f9b7ffcd",
+    "simple_consumer.go": "a8b24be21ba572d561e6b400c98c16a9453773f8ed6a7ba94a08626468659dea",
     "simple_consumer_options.go": "d24c4def53f00b324eb4cea6d498d87e2127f0f65d20ce1e0c48a116aca88f72",
     "simple_thread_pool.go": "f6e3ec76238822539484d9c0c96b3761741d8adf979f6bf46616012dcf42bd64",
     "trace.go": "1a480254170cb1d09533ce00e6e696d6868189e560115d5108a28dd8efb3cdf9",

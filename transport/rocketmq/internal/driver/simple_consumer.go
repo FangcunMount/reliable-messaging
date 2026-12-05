@@ -210,14 +210,57 @@ func (sc *defaultSimpleConsumer) GetGroupName() string {
 	return sc.groupName
 }
 
+// RocketMQ 5.5.1 dereferences missing Settings before validating or popping the queue.
+const missingReceiveSettings = `Cannot invoke "apache.rocketmq.v2.Settings.getClientType()" because "settings" is null. NullPointerException. org.apache.rocketmq.proxy.grpc.v2.consumer.ReceiveMessageActivity.receiveMessage(ReceiveMessageActivity.java:67)`
+
+func isMissingReceiveSettings(frames []*v2.ReceiveMessageResponse) bool {
+	// ReceiveMessageResponseStreamWriter appends a delivery timestamp to error streams.
+	if len(frames) == 2 && frames[1].GetDeliveryTimestamp() != nil {
+		frames = frames[:1]
+	}
+	if len(frames) != 1 {
+		return false
+	}
+	status := frames[0].GetStatus()
+	return status.GetCode() == v2.Code_INTERNAL_SERVER_ERROR && status.GetMessage() == missingReceiveSettings
+}
+
 func (sc *defaultSimpleConsumer) receiveMessage(ctx context.Context, request *v2.ReceiveMessageRequest, messageQueue *v2.MessageQueue, timeout time.Duration) ([]*MessageView, error) {
-	ctx = sc.cli.Sign(ctx)
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+
+	target := utils.EndpointsToString(messageQueue.GetBroker().GetEndpoints())
+	session := sc.cli.findDefaultClientSession(target)
+	var registration *telemetryRegistration
+	if session != nil {
+		registration = session.confirmedRegistration.Load()
+	}
+	messages, missingSettings, err := sc.receiveMessageOnce(ctx, request, messageQueue)
+	if !missingSettings || ctx.Err() != nil {
+		return messages, err
+	}
+	sc.cli.log.Infof("Broker has no ReceiveMessage Settings for client; restoring telemetry registration, target=%s", target)
+	if session == nil {
+		var sessionErr error
+		session, sessionErr = sc.cli.getDefaultClientSession(target)
+		if sessionErr != nil {
+			return nil, err
+		}
+	}
+	if !session.recoverReceiveSettings(ctx, registration) || ctx.Err() != nil {
+		return nil, err
+	}
+	sc.cli.log.Infof("Broker confirmed Settings; retrying ReceiveMessage once, target=%s", target)
+	messages, _, err = sc.receiveMessageOnce(ctx, request, messageQueue)
+	return messages, err
+}
+
+func (sc *defaultSimpleConsumer) receiveMessageOnce(ctx context.Context, request *v2.ReceiveMessageRequest, messageQueue *v2.MessageQueue) ([]*MessageView, bool, error) {
+	ctx = sc.cli.Sign(ctx)
 	endpoints := messageQueue.GetBroker().GetEndpoints()
 	receiveMessageClient, err := sc.cli.clientManager.ReceiveMessage(ctx, endpoints, request)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	type receiveResult struct {
 		responses []*v2.ReceiveMessageResponse
@@ -247,10 +290,10 @@ func (sc *defaultSimpleConsumer) receiveMessage(ctx context.Context, request *v2
 	select {
 	case <-ctx.Done():
 		// timeout
-		return nil, fmt.Errorf("[error] CODE=DEADLINE_EXCEEDED")
+		return nil, false, fmt.Errorf("[error] CODE=DEADLINE_EXCEEDED")
 	case result := <-done:
 		if result.err != nil {
-			return nil, result.err
+			return nil, false, result.err
 		}
 		messageViewList := make([]*MessageView, 0)
 		status := &v2.Status{
@@ -271,18 +314,16 @@ func (sc *defaultSimpleConsumer) receiveMessage(ctx context.Context, request *v2
 				sc.cli.log.Warnf("[bug] not recognized content for receive message response, mq=%v, resp=%v", messageQueue, resp)
 			}
 		}
-		for _, message := range messageList {
-			messageView := fromProtobuf_MessageView2(message, messageQueue, deliveryTimestamp)
-			messageViewList = append(messageViewList, messageView)
-		}
-		if status.GetCode() == v2.Code_OK {
-			return messageViewList, nil
-		} else {
-			return nil, &ErrRpcStatus{
+		if status.GetCode() != v2.Code_OK {
+			return nil, isMissingReceiveSettings(result.responses), &ErrRpcStatus{
 				Code:    int32(status.GetCode()),
 				Message: status.GetMessage(),
 			}
 		}
+		for _, message := range messageList {
+			messageViewList = append(messageViewList, fromProtobuf_MessageView2(message, messageQueue, deliveryTimestamp))
+		}
+		return messageViewList, false, nil
 	}
 }
 
